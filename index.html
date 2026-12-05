@@ -200,6 +200,11 @@ function rockyFn(light, dark, scale, seed, opts = {}) {
     if (opts.maria) e -= 0.25 * smooth(0.5, 0.62, fbm(x * 1.2, y * 1.2, z * 1.2, 3, seed + 9));
     mix(o, dark, light, clamp01((e - 0.25) * 2));
     if (opts.caps && Math.abs(lat) > 1.38) { o[0] = 240; o[1] = 236; o[2] = 230; }
+    if (opts.heart) {   // región clara con forma de corazón (Tombaugh Regio, Plutón)
+      const h = opts.heart, dx = x - h.x, dy = y - h.y, dz = z - h.z;
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz) + (fbm(x * 6, y * 6, z * 6, 3, seed + 5) - 0.5) * 0.18;
+      mix(o, o.slice(), h.c, smooth(h.r, h.r * 0.6, d));
+    }
   };
 }
 function bandsFn(colors, freq, turb, seed, spot) {
@@ -264,7 +269,35 @@ const BODIES = [
     tex: () => sphereTexture(512, 256, bandsFn([[52, 92, 200], [72, 112, 222], [40, 76, 182], [92, 132, 232]], 8, 1.5, 101)),
     desc: 'El planeta más lejano. Tiene los vientos más rápidos del sistema solar, de más de 2.000 km/h.',
     datos: [['Diámetro', '49.244 km'], ['Distancia al Sol', '4.495 M km (30,1 UA)'], ['Día (rotación)', '16 h 6 min'], ['Año', '164,8 años'], ['Lunas', '16'], ['Temperatura', '≈ −200 °C']] },
+  // Órbita kepleriana (elementos J2000): a = semieje mayor en unidades de escena, e = excentricidad,
+  // incl = inclinación, nodo = long. del nodo ascendente, peri = long. del perihelio (grados).
+  { id: 'pluton', nombre: 'Plutón', tipo: 'Planeta enano', color: '#d9b99b', radio: 0.4, periodo: 90560, rot: -6.389, tilt: 122, L0: 238.93,
+    orbita: { a: 190, e: 0.2488, incl: 17.14, nodo: 110.30, peri: 224.07 },
+    tex: () => sphereTexture(512, 256, rockyFn([214, 186, 156], [110, 70, 52], 4, 111,
+      { heart: { x: Math.cos(0.2) * Math.cos(2.2), y: Math.sin(0.2), z: Math.cos(0.2) * Math.sin(2.2), r: 0.55, c: [244, 236, 222] } })),
+    desc: 'Planeta enano del cinturón de Kuiper. Fue el noveno planeta hasta 2006, cuando la UAI lo reclasificó. Su órbita es tan excéntrica e inclinada que durante parte de su recorrido está más cerca del Sol que Neptuno.',
+    datos: [['Diámetro', '2.377 km'], ['Distancia media al Sol', '5.906 M km (39,5 UA)'], ['Día (rotación)', '6,4 días (retrógrada)'], ['Año', '248 años'], ['Inclinación orbital', '17,1°'], ['Lunas', '5 (la mayor, Caronte)'], ['Temperatura', '≈ −233 °C']] },
 ];
+
+/* Posición en la eclíptica para una órbita elíptica, dada la anomalía excéntrica E.
+   Eje x = eclíptica X, eje -z = eclíptica Y, eje y = norte de la eclíptica (igual que las órbitas circulares). */
+function keplerPos(o, E, out = new THREE.Vector3()) {
+  const DEG = Math.PI / 180;
+  const xp = o.a * (Math.cos(E) - o.e), yp = o.a * Math.sqrt(1 - o.e * o.e) * Math.sin(E);
+  const w = (o.peri - o.nodo) * DEG, N = o.nodo * DEG, i = o.incl * DEG;
+  const cw = Math.cos(w), sw = Math.sin(w), cN = Math.cos(N), sN = Math.sin(N), ci = Math.cos(i);
+  const X = (cw * cN - sw * sN * ci) * xp + (-sw * cN - cw * sN * ci) * yp;
+  const Y = (cw * sN + sw * cN * ci) * xp + (-sw * sN + cw * cN * ci) * yp;
+  const Z = (sw * Math.sin(i)) * xp + (cw * Math.sin(i)) * yp;
+  return out.set(X, Z, -Y);
+}
+/* Resuelve la ecuación de Kepler M = E − e·sen E (Newton-Raphson). */
+function solveKepler(M, e) {
+  M = ((M % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  let E = e < 0.8 ? M : Math.PI;
+  for (let k = 0; k < 8; k++) E -= (E - e * Math.sin(E) - M) / (1 - e * Math.cos(E));
+  return E;
+}
 
 /* ---------------- Escena ---------------- */
 const container = document.getElementById('scene');
@@ -330,6 +363,15 @@ function makeLabel(b, group) {
 function orbitLine(radius, color, opacity) {
   const pts = [];
   for (let i = 0; i <= 256; i++) { const a = i / 256 * Math.PI * 2; pts.push(new THREE.Vector3(Math.cos(a) * radius, 0, Math.sin(a) * radius)); }
+  const line = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+  orbitLines.push(line);
+  return line;
+}
+
+function ellipseLine(o, color, opacity) {
+  const pts = [];
+  for (let k = 0; k < 512; k++) pts.push(keplerPos(o, k / 512 * Math.PI * 2));
   const line = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
     new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
   orbitLines.push(line);
@@ -416,7 +458,7 @@ function buildPlanet(b) {
     ring.rotation.x = -Math.PI / 2; tilt.add(ring);
   }
 
-  const line = orbitLine(b.dist, b.id === 'tierra' ? 0x4da6ff : 0x5a6f99, b.id === 'tierra' ? 0.55 : b.parent ? 0.25 : 0.3);
+  const line = b.orbita ? ellipseLine(b.orbita, 0x8a7a99, 0.35) : orbitLine(b.dist, b.id === 'tierra' ? 0x4da6ff : 0x5a6f99, b.id === 'tierra' ? 0.55 : b.parent ? 0.25 : 0.3);
   parent.add(line);
   makeLabel(b, group);
   bodies[b.id] = { ...b, group, mesh, ...extra };
@@ -432,6 +474,11 @@ function updateBodies() {
   for (const b of Object.values(bodies)) {
     if (b.id === 'sol') { b.mesh.rotation.y = simDays / 25.4 * Math.PI * 2; continue; }
     const L = b.L0 * DEG + Math.PI * 2 * simDays / b.periodo;
+    if (b.orbita) {   // órbita elíptica: anomalía media = longitud media − longitud del perihelio
+      keplerPos(b.orbita, solveKepler(L - b.orbita.peri * DEG, b.orbita.e), b.group.position);
+      b.mesh.rotation.y = Math.PI * 2 * simDays / b.rot;
+      continue;
+    }
     const incl = b.parent ? Math.sin(L) * b.dist * Math.sin(5.1 * DEG) : 0;
     b.group.position.set(Math.cos(L) * b.dist, incl, -Math.sin(L) * b.dist);
     if (b.id === 'luna') b.mesh.rotation.y = L + Math.PI;   // rotación sincrónica
@@ -495,7 +542,7 @@ const $ = id => document.getElementById(id);
 function showInfo(b) {
   if (!b) {
     $('infoTag').textContent = 'Vista general'; $('infoName').textContent = 'Sistema Solar';
-    $('infoDesc').textContent = 'Ocho planetas orbitan el Sol. Los cuatro interiores son rocosos; los cuatro exteriores son gigantes de gas y hielo.';
+    $('infoDesc').textContent = 'Ocho planetas orbitan el Sol. Los cuatro interiores son rocosos; los cuatro exteriores son gigantes de gas y hielo. Más allá de Neptuno, el planeta enano Plutón recorre una órbita excéntrica e inclinada.';
     $('infoTable').innerHTML = [['Edad', '4.600 millones de años'], ['Planetas', '8'], ['Planetas enanos', '5 reconocidos'], ['Radio heliosfera', '≈ 120 UA']]
       .map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join('');
     return;
